@@ -1,0 +1,16 @@
+{
+  "manifest": {
+    "name": "PinePods",
+    "description": "Browse your PinePods podcasts and sync listening progress."
+  },
+  "config_entries": {
+    "server_url": {
+      "label": "PinePods URL",
+      "description": "The address Music Assistant uses to reach PinePods."
+    },
+    "api_key": {
+      "label": "PinePods API key",
+      "description": "A personal API key for the PinePods library to sync."
+    }
+  }
+}

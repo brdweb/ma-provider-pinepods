@@ -1,0 +1,16 @@
+{
+  "type": "music",
+  "domain": "pinepods",
+  "stage": "alpha",
+  "name": "PinePods",
+  "description": "Browse your PinePods podcasts and sync listening progress.",
+  "codeowners": [
+    "@brdweb"
+  ],
+  "provides": [
+    "podcast"
+  ],
+  "requirements": [],
+  "documentation": "https://github.com/brdweb/ma-provider-pinepods#readme",
+  "multi_instance": true
+}
