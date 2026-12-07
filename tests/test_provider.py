@@ -28,6 +28,7 @@ async def test_playback(mass: MusicAssistant) -> None:
         "completed": False,
         "listenduration": 30,
     }
+    count = 2
     writes = []
     pages = []
 
@@ -37,7 +38,9 @@ async def test_playback(mass: MusicAssistant) -> None:
         if route == "get_user":
             return web.json_response({"retrieved_id": 7})
         if route == "return_pods_extra/7":
-            return web.json_response({"pods": [{"podcastid": 3, "podcastname": "Example"}]})
+            return web.json_response(
+                {"pods": [{"podcastid": 3, "podcastname": "Example", "episodecount": count}]}
+            )
         if route == "podcast_episodes":
             offset = int(request.query["offset"])
             pages.append(offset)
@@ -72,6 +75,12 @@ async def test_playback(mass: MusicAssistant) -> None:
         assert isinstance(provider, MusicProvider)
         assert [p.name async for p in provider.get_library_podcasts()] == ["Example"]
         assert [e.item_id async for e in provider.get_podcast_episodes("3")] == ["9", "10"]
+        for count in (2, 3):
+            await provider.sync_library(MediaType.PODCAST)
+            stored = await mass.music.podcasts.get_library_item_by_prov_id(
+                "3", step.result["instance_id"]
+            )
+            assert getattr(stored, "total_episodes", None) == count
         assert pages[-2:] == [0, 1]
         kind = MediaType.PODCAST_EPISODE
         item = await provider.get_podcast_episode("9")
