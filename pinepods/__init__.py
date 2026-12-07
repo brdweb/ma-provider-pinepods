@@ -120,6 +120,7 @@ class PinePodsProvider(MusicProvider):
             provider=self.instance_id,
             name=row["podcastname"],
             publisher=row.get("author"),
+            total_episodes=int(row.get("episodecount") or 0),
             provider_mappings=self._mapping(item_id),
             metadata=self._metadata(row.get("description"), row.get("artworkurl")),
         )
@@ -156,6 +157,22 @@ class PinePodsProvider(MusicProvider):
         async for row in self.client.rows(f"return_pods_extra/{self.client.user_id}", "pods"):
             if not row.get("is_youtube"):
                 yield self._podcast(row)
+
+    @override
+    async def sync_library(self, media_type: MediaType) -> None:
+        """Keep episode counts current: the server stores one only for a podcast it has none for."""
+        await super().sync_library(media_type)
+        if media_type != MediaType.PODCAST:
+            return
+        podcasts = self.mass.music.podcasts
+        async for pod in self.get_library_podcasts():
+            item = await podcasts.get_library_item_by_prov_id(pod.item_id, self.instance_id)
+            if item and pod.total_episodes and item.total_episodes != pod.total_episodes:
+                await self.mass.music.database.update(
+                    podcasts.db_table,
+                    {"item_id": int(item.item_id)},
+                    {"total_episodes": pod.total_episodes},
+                )
 
     async def get_podcast(self, prov_podcast_id: str) -> Podcast:
         """Load an individual podcast."""
