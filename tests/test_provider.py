@@ -1,13 +1,18 @@
 """Load PinePods in a real Music Assistant server against a test HTTP service."""
 
+import asyncio
+import time
 from typing import Any
 
-from aiohttp import web
+import pytest
+from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 from music_assistant_models.enums import MediaType, ProviderTier
+from music_assistant_models.errors import ProviderUnavailableError
 
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
+from pinepods.client import MAX_CONCURRENT_REQUESTS, PAGE_SIZE, PinePodsClient
 from tests import DOMAIN
 
 
@@ -98,3 +103,90 @@ async def test_playback(mass: MusicAssistant) -> None:
         assert writes[-1]["updates"][0]["finished"]
         episode["listenduration"] = 540
         assert (await provider.get_resume_position("9", kind))[:2] == (False, 540000)
+
+
+async def test_episode_pages_request_large_limit(mass: MusicAssistant) -> None:
+    """Episode fetches request large pages while still paginating capped responses."""
+    requests: list[tuple[int, int]] = []
+    total = 5
+
+    async def api(request: web.Request) -> web.Response:
+        route = request.match_info["route"]
+        if route == "get_user":
+            return web.json_response({"retrieved_id": 7})
+        if route == "podcast_episodes":
+            offset = int(request.query["offset"])
+            limit = int(request.query["limit"])
+            requests.append((offset, limit))
+            end = min(offset + 2, total)
+            return web.json_response(
+                {
+                    "episodes": [
+                        {
+                            "Episodeid": 10 + idx,
+                            "Episodetitle": f"Episode {idx}",
+                            "podcastname": "Example",
+                        }
+                        for idx in range(offset, end)
+                    ],
+                    "total": total,
+                }
+            )
+        raise web.HTTPNotFound
+
+    app = web.Application()
+    app.router.add_route("*", "/api/data/{route:.+}", api)
+    async with TestServer(app) as server:
+        step = await mass.config.setup_provider(DOMAIN)
+        step = await mass.config.submit_setup_flow(
+            step.flow_id,
+            {"server_url": str(server.make_url("/")), "api_key": "test-personal-key"},
+        )
+        assert step.result, step.errors
+        provider = mass.get_provider(step.result["instance_id"])
+        assert isinstance(provider, MusicProvider)
+        ids = [ep.item_id async for ep in provider.get_podcast_episodes("3")]
+        assert ids == ["10", "11", "12", "13", "14"]
+        assert PAGE_SIZE == 1000
+        assert requests == [(0, PAGE_SIZE), (2, PAGE_SIZE), (4, PAGE_SIZE)]
+
+
+async def test_burst_requests_use_concurrency_limit_and_respect_retry_after() -> None:
+    """Bursts past 10 requests run concurrently up to the cap while still honoring HTTP 429."""
+    in_flight = 0
+    peak_in_flight = 0
+    return_429 = False
+    hits = 0
+
+    async def api(_request: web.Request) -> web.Response:
+        nonlocal in_flight, peak_in_flight, hits
+        hits += 1
+        if return_429:
+            return web.Response(status=429, headers={"Retry-After": "30"})
+        in_flight += 1
+        peak_in_flight = max(peak_in_flight, in_flight)
+        try:
+            await asyncio.sleep(0.02)
+            return web.json_response({"ok": True})
+        finally:
+            in_flight -= 1
+
+    app = web.Application()
+    app.router.add_route("*", "/api/data/{route:.+}", api)
+    async with TestServer(app) as server, ClientSession() as session:
+        client = PinePodsClient(session, str(server.make_url("/")), "test-personal-key")
+        started = time.monotonic()
+        results = await asyncio.gather(*(client.request("ping") for _ in range(15)))
+        elapsed = time.monotonic() - started
+        assert len(results) == 15
+        assert elapsed < 0.8
+        assert 1 < peak_in_flight <= MAX_CONCURRENT_REQUESTS
+
+        return_429 = True
+        with pytest.raises(ProviderUnavailableError, match="429"):
+            await client.request("ping")
+        hits_after_429 = hits
+        return_429 = False
+        with pytest.raises(ProviderUnavailableError, match="retry later"):
+            await client.request("ping")
+        assert hits == hits_after_429
