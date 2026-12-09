@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import time
 from collections.abc import AsyncIterator
@@ -11,7 +12,8 @@ from aiohttp import ClientError, ClientSession, ClientTimeout
 from music_assistant_models.errors import LoginFailed, MediaNotFoundError, ProviderUnavailableError
 from yarl import URL
 
-from music_assistant.helpers.throttle_retry import Throttler
+MAX_CONCURRENT_REQUESTS = 10
+PAGE_SIZE = 1000
 
 
 class PinePodsClient:
@@ -28,7 +30,7 @@ class PinePodsClient:
         self.session = session
         self._key = key
         self.user_id = 0
-        self.throttler = Throttler(10)
+        self._semaphore = asyncio.Semaphore(MAX_CONCURRENT_REQUESTS)
         self.retry_after = 0.0
 
     async def login(self) -> None:
@@ -50,32 +52,36 @@ class PinePodsClient:
         body: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Request JSON without forwarding the key on redirects."""
-        await self.throttler.acquire()
         if time.monotonic() < self.retry_after:
             raise ProviderUnavailableError("PinePods requested a retry later")
-        try:
-            async with self.session.request(
-                "GET" if body is None else "POST",
-                self.origin.with_path(f"/api/data/{route}"),
-                headers={"Api-Key": self._key},
-                params=params,
-                json=body,
-                allow_redirects=False,
-                timeout=ClientTimeout(total=30),
-            ) as response:
-                if response.status in (401, 403):
-                    raise LoginFailed("PinePods denied access")
-                if response.status == 404:
-                    raise MediaNotFoundError("PinePods could not find this item")
-                if response.status == 429:
-                    delay = response.headers.get("Retry-After", "")
-                    self.retry_after = time.monotonic() + (int(delay) if delay.isdigit() else 60)
-                if response.status != 200:
-                    raise ProviderUnavailableError(f"PinePods returned HTTP {response.status}")
-                result: dict[str, Any] = await response.json()
-                return result
-        except (ClientError, TimeoutError) as err:
-            raise ProviderUnavailableError("Could not reach PinePods") from err
+        async with self._semaphore:
+            if time.monotonic() < self.retry_after:
+                raise ProviderUnavailableError("PinePods requested a retry later")
+            try:
+                async with self.session.request(
+                    "GET" if body is None else "POST",
+                    self.origin.with_path(f"/api/data/{route}"),
+                    headers={"Api-Key": self._key},
+                    params=params,
+                    json=body,
+                    allow_redirects=False,
+                    timeout=ClientTimeout(total=30),
+                ) as response:
+                    if response.status in (401, 403):
+                        raise LoginFailed("PinePods denied access")
+                    if response.status == 404:
+                        raise MediaNotFoundError("PinePods could not find this item")
+                    if response.status == 429:
+                        delay = response.headers.get("Retry-After", "")
+                        self.retry_after = time.monotonic() + (
+                            int(delay) if delay.isdigit() else 60
+                        )
+                    if response.status != 200:
+                        raise ProviderUnavailableError(f"PinePods returned HTTP {response.status}")
+                    result: dict[str, Any] = await response.json()
+                    return result
+            except (ClientError, TimeoutError) as err:
+                raise ProviderUnavailableError("Could not reach PinePods") from err
 
     async def rows(
         self,
@@ -86,7 +92,9 @@ class PinePodsClient:
         """Read lists with and without PinePods' offset/total envelope."""
         offset = 0
         while True:
-            data = await self.request(route, {**(params or {}), "offset": offset, "limit": 100})
+            data = await self.request(
+                route, {**(params or {}), "offset": offset, "limit": PAGE_SIZE}
+            )
             rows = data[field]
             for row in rows:
                 yield {key.lower(): value for key, value in row.items()}
