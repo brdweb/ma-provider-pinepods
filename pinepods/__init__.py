@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, override
 
@@ -23,6 +23,7 @@ from music_assistant_models.media_items import (
     MediaItemImage,
     MediaItemMetadata,
     MediaItemType,
+    Playlist,
     Podcast,
     PodcastEpisode,
     ProviderMapping,
@@ -32,6 +33,7 @@ from music_assistant_models.media_items import (
 from music_assistant_models.streamdetails import StreamDetails
 from yarl import URL
 
+from music_assistant.constants import PlaylistPlayableItem
 from music_assistant.models.music_provider import MusicProvider
 
 from .client import PinePodsClient
@@ -45,6 +47,7 @@ if TYPE_CHECKING:
 FEATURES = {
     ProviderFeature.LIBRARY_PODCASTS,
     ProviderFeature.LIBRARY_PODCASTS_EDIT,
+    ProviderFeature.LIBRARY_PLAYLISTS,
     ProviderFeature.SEARCH,
     ProviderFeature.BROWSE,
 }
@@ -196,6 +199,61 @@ class PinePodsProvider(MusicProvider):
         """Resolve a playable episode."""
         return self._episode(await self.client.metadata(prov_item_id))
 
+    def _playlist(self, row: dict[str, Any]) -> Playlist:
+        item_id = str(row["playlist_id"])
+        previews = row.get("preview_episodes") or []
+        return Playlist(
+            item_id=item_id,
+            provider=self.instance_id,
+            name=row["name"],
+            owner=self.name,
+            supported_mediatypes={MediaType.PODCAST_EPISODE},
+            provider_mappings=self._mapping(item_id),
+            metadata=self._metadata(
+                row.get("description"), previews[0].get("artwork") if previews else None
+            ),
+        )
+
+    async def get_library_playlists(self) -> AsyncGenerator[Playlist]:
+        """List the account's smart playlists, which PinePods fills by its own rules."""
+        data = await self.client.request("get_playlists", {"user_id": self.client.user_id})
+        for row in data["playlists"]:
+            yield self._playlist(row)
+
+    async def get_playlist(self, prov_playlist_id: str) -> Playlist:
+        """Load an individual playlist; PinePods only serves them as a list."""
+        async for playlist in self.get_library_playlists():
+            if playlist.item_id == prov_playlist_id:
+                return playlist
+        raise MediaNotFoundError("PinePods could not find this playlist")
+
+    async def get_playlist_tracks(
+        self, prov_playlist_id: str, page: int = 0
+    ) -> Sequence[PlaylistPlayableItem]:
+        """Return the episodes a playlist currently holds, in its own order."""
+        if page > 0:
+            return []
+        episodes = await self._episodes(
+            "get_playlist_episodes",
+            "episodes",
+            {"user_id": self.client.user_id, "playlist_id": int(prov_playlist_id)},
+        )
+        for position, episode in enumerate(episodes, 1):
+            episode.position = position
+        return episodes
+
+    async def _episodes(
+        self, route: str, field: str, params: dict[str, Any]
+    ) -> list[PodcastEpisode]:
+        episodes = []
+        async for row in self.client.rows(route, field, params):
+            if not row.get("is_youtube"):
+                if not row.get("podcastid"):
+                    episodes.append(await self.get_podcast_episode(str(row["episodeid"])))
+                else:
+                    episodes.append(self._episode(row))
+        return episodes
+
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Resolve the signed stream only at playback time."""
         if media_type != MediaType.PODCAST_EPISODE:
@@ -287,10 +345,7 @@ class PinePodsProvider(MusicProvider):
         if key == "podcasts":
             return [pod async for pod in self.get_library_podcasts()]
         if key == "playlists":
-            data = await self.client.request("get_playlists", {"user_id": uid})
-            return [
-                self._folder(f"playlist/{r['playlist_id']}", r["name"]) for r in data["playlists"]
-            ]
+            return [playlist async for playlist in self.get_library_playlists()]
         routes = {
             "queue": ("get_queued_episodes", "data"),
             "saved": (f"saved_episode_list/{uid}", "saved_episodes"),
@@ -298,24 +353,13 @@ class PinePodsProvider(MusicProvider):
             "progress": (f"user_history/{uid}", "data"),
             "downloads": ("download_episode_list", "downloaded_episodes"),
         }
-        params: dict[str, Any] = {"user_id": uid}
-        if key.startswith("playlist/"):
-            route, field = "get_playlist_episodes", "episodes"
-            params["playlist_id"] = int(key.split("/")[1])
-        elif key in routes:
-            route, field = routes[key]
-        else:
+        if key not in routes:
             raise MediaNotFoundError("Unknown PinePods folder")
+        route, field = routes[key]
+        params: dict[str, Any] = {"user_id": uid}
         if key == "progress":
             params["filter"] = "in_progress"
-        items: list[MediaItemType | BrowseFolder] = []
-        async for row in self.client.rows(route, field, params):
-            if not row.get("is_youtube"):
-                if not row.get("podcastid"):
-                    items.append(await self.get_podcast_episode(str(row["episodeid"])))
-                else:
-                    items.append(self._episode(row))
-        return items
+        return [*await self._episodes(route, field, params)]
 
     async def search(
         self, search_query: str, media_types: list[MediaType], limit: int = 5

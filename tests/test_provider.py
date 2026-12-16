@@ -8,7 +8,7 @@ import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 from music_assistant_models.enums import MediaType, ProviderTier
-from music_assistant_models.errors import ProviderUnavailableError
+from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
 
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
@@ -103,6 +103,73 @@ async def test_playback(mass: MusicAssistant) -> None:
         assert writes[-1]["updates"][0]["finished"]
         episode["listenduration"] = 540
         assert (await provider.get_resume_position("9", kind))[:2] == (False, 540000)
+
+
+async def test_playlists(mass: MusicAssistant) -> None:
+    """Playlists sync to the library and list their episodes in the playlist's order."""
+    rows = [
+        {"episodeid": 12, "podcastid": 3, "podcastname": "Example", "episodetitle": "Second"},
+        {"episodeid": 11, "podcastid": 3, "podcastname": "Example", "episodetitle": "First"},
+        {"episodeid": 13, "podcastid": 3, "podcastname": "Example", "is_youtube": True},
+    ]
+
+    async def api(request: web.Request) -> web.Response:
+        route = request.match_info["route"]
+        if route == "get_user":
+            return web.json_response({"retrieved_id": 7})
+        if route == "get_playlists":
+            assert request.query["user_id"] == "7"
+            return web.json_response(
+                {
+                    "playlists": [
+                        {
+                            "playlist_id": 5,
+                            "name": "Quick Listens",
+                            "description": "Short episodes",
+                            "preview_episodes": [{"title": "Second", "artwork": "/art.png"}],
+                        },
+                        {"playlist_id": 6, "name": "Empty", "preview_episodes": []},
+                    ]
+                }
+            )
+        if route == "get_playlist_episodes":
+            assert request.query["playlist_id"] == "5"
+            offset = int(request.query["offset"])
+            return web.json_response({"episodes": rows[offset : offset + 2], "total": len(rows)})
+        raise web.HTTPNotFound
+
+    app = web.Application()
+    app.router.add_route("*", "/api/data/{route:.+}", api)
+    async with TestServer(app) as server:
+        step = await mass.config.setup_provider(DOMAIN)
+        step = await mass.config.submit_setup_flow(
+            step.flow_id, {"server_url": str(server.make_url("/")), "api_key": "test-personal-key"}
+        )
+        assert step.result, step.errors
+        instance_id = step.result["instance_id"]
+        provider = mass.get_provider(instance_id)
+        assert isinstance(provider, MusicProvider)
+        playlist = await provider.get_playlist("5")
+        assert playlist.name == "Quick Listens"
+        assert playlist.supported_mediatypes == {MediaType.PODCAST_EPISODE}
+        assert not playlist.is_editable
+        assert playlist.metadata.images
+        assert playlist.metadata.images[0].path == str(server.make_url("/art.png"))
+        with pytest.raises(MediaNotFoundError):
+            await provider.get_playlist("99")
+        episodes = [e async for e in provider.iter_playlist_tracks("5")]
+        assert [(e.item_id, e.position) for e in episodes] == [("12", 1), ("11", 2)]
+        browsed = await provider.browse(f"{instance_id}://playlists")
+        assert [(p.media_type, p.name) for p in browsed] == [
+            (MediaType.PLAYLIST, "Quick Listens"),
+            (MediaType.PLAYLIST, "Empty"),
+        ]
+        await provider.sync_library(MediaType.PLAYLIST)
+        stored = await mass.music.playlists.get_library_item_by_prov_id("5", instance_id)
+        assert stored
+        assert stored.name == "Quick Listens"
+        listed = await mass.music.playlists.tracks(stored.item_id, "library")
+        assert [e.name for e in listed] == ["Second", "First"]
 
 
 async def test_episode_pages_request_large_limit(mass: MusicAssistant) -> None:
