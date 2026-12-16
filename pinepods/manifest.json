@@ -1,7 +1,7 @@
 {
   "type": "music",
   "domain": "pinepods",
-  "stage": "alpha",
+  "stage": "beta",
   "name": "PinePods",
   "description": "Browse your PinePods podcasts and sync listening progress.",
   "codeowners": [
