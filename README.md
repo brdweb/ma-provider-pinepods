@@ -1,6 +1,6 @@
 # PinePods for Music Assistant
 
-Browse your PinePods subscriptions, queue, playlists, saved episodes, downloads, listening history in progress and recent episodes in Music Assistant. Episodes use Music Assistant's podcast player, including its playback speed and resume controls. Stops, position updates and completions sync back to the same PinePods account.
+Browse your PinePods subscriptions, queue, playlists, saved episodes, downloads, listening history in progress and recent episodes in Music Assistant. Episodes use Music Assistant's podcast player, including its playback speed and resume controls. Stops, position updates and completions sync back to the same PinePods account. PinePods playlists also appear on Music Assistant's Playlists page, where each one plays as a whole. PinePods fills them by its own rules, so they are read-only here, and Music Assistant refreshes their contents about every 15 minutes.
 
 ## Setup
 
