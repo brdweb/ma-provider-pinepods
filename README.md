@@ -6,7 +6,7 @@ Browse your PinePods subscriptions, queue, playlists, saved episodes, downloads,
 
 For development, use Music Assistant's community-provider loader. With Python 3.14, uv and the Music Assistant system dependencies installed, run `uv sync --locked` and `scripts/run.sh` from this checkout. Open Music Assistant, choose **Settings → Music sources → Add → PinePods**, then enter your server's HTTP or HTTPS origin and a personal PinePods API key. Use one provider instance per account. Music Assistant must be able to reach PinePods and the episode enclosures.
 
-The provider targets the Music Assistant 2.11 community-provider API. The PinePods server must support the progress endpoint and podcast-scoped RSS keys. Server downloads and local-media episodes stream through PinePods. Private feeds requiring enclosure credentials should be downloaded on the server first. YouTube channels are outside this provider's library.
+The provider targets the Music Assistant 2.11 community-provider API and is tested against Music Assistant 2.11.1 and the 2.12 nightlies. It needs PinePods 0.9.3 or later, the first release with the progress endpoint; earlier servers reject every progress report. Server downloads and local-media episodes stream through PinePods. Private feeds requiring enclosure credentials should be downloaded on the server first. YouTube channels are outside this provider's library.
 
 ## Using a PinePods client
 
