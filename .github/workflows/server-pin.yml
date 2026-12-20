@@ -2,12 +2,17 @@ name: Server pin
 
 # Moves the server the provider is developed against to a newer release of the server, with
 # scripts/server_pin.py, and pushes that to the default branch once the type check and the tests
-# pass on it. The server starts it in the template after each nightly and beta; start it by hand
-# under Actions. A move that fails its checks opens an issue, which the next move closes.
+# pass on it. The server notifies only the template after each nightly and beta, never a provider
+# made from it, so here a daily run takes the newest nightly or beta itself; start it by hand
+# under Actions for a given release. A move that fails its checks opens an issue, which the next
+# move closes.
 
 on:
   repository_dispatch:
     types: [server-release]
+  # after the server's nightly, which it publishes around 03:45 UTC
+  schedule:
+    - cron: "30 5 * * *"
   workflow_dispatch:
     inputs:
       version:
@@ -23,7 +28,6 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  VERSION: ${{ github.event.client_payload.server_version || inputs.version }}
   ISSUE_TITLE: The provider does not pass on the newest server
 
 jobs:
@@ -37,6 +41,7 @@ jobs:
     outputs:
       move: ${{ steps.release.outputs.move }}
       sha: ${{ steps.release.outputs.sha }}
+      version: ${{ steps.release.outputs.version }}
     steps:
       # the branch as it is now, with the pin an earlier run may just have moved
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -47,7 +52,14 @@ jobs:
         id: release
         env:
           GH_TOKEN: ${{ github.token }}
+          REQUESTED: ${{ github.event.client_payload.server_version || inputs.version }}
         run: |
+          VERSION="$REQUESTED"
+          if [ -z "$VERSION" ]; then
+            # a scheduled run: the newest nightly or beta, the releases of dev
+            VERSION=$(gh api "repos/music-assistant/server/releases?per_page=30" --jq \
+              '[.[] | select(.prerelease and (.tag_name | test("(b[0-9]+|\\.dev[0-9]+)$")))][0].tag_name // ""')
+          fi
           if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(b[0-9]+|rc[0-9]+|\.dev[0-9]+)?$ ]]; then
             echo "::error::'$VERSION' is not a release of the server, such as 2.11.0"
             exit 1
@@ -58,6 +70,7 @@ jobs:
           dev=$(gh api "repos/music-assistant/server/compare/$VERSION...dev" --jq .status)
           echo "$VERSION is $newer of the pin $pin; dev is $dev of $VERSION"
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           if [ "$newer" = ahead ] && { [ "$dev" = ahead ] || [ "$dev" = identical ]; }; then
             echo "move=true" >> "$GITHUB_OUTPUT"
           fi
@@ -65,6 +78,8 @@ jobs:
         if: steps.release.outputs.move == 'true'
       - name: Move the pin
         if: steps.release.outputs.move == 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
         run: |
           uv run --no-project --python 3.14 python scripts/server_pin.py "$VERSION"
           uv lock
@@ -93,6 +108,8 @@ jobs:
     permissions:
       contents: write
       issues: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
     steps:
       # the commit that was checked; a branch that moved meanwhile refuses the push
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -145,6 +162,8 @@ jobs:
     timeout-minutes: 5
     permissions:
       issues: write
+    env:
+      VERSION: ${{ needs.check.outputs.version }}
     steps:
       - name: Report the failed checks in an issue
         env:
