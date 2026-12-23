@@ -1460,7 +1460,7 @@ wheels = [
 [[package]]
 name = "music-assistant"
 version = "0.0.0"
-source = { git = "https://github.com/music-assistant/server?rev=2.12.0.dev2026122203#e9bc3e40998c4f7da0502b133919a265de53c33a" }
+source = { git = "https://github.com/music-assistant/server?rev=2.12.0.dev2026122303#11b7889faa13e3c77cd19de72293be6da3a4460c" }
 dependencies = [
     { name = "aiodns" },
     { name = "aiofiles" },
@@ -1509,10 +1509,10 @@ dependencies = [
 
 [[package]]
 name = "music-assistant-frontend"
-version = "2.17.410"
-source = { url = "https://github.com/music-assistant/frontend/releases/download/2.17.410/music_assistant_frontend-2.17.410-py3-none-any.whl" }
+version = "2.17.411"
+source = { url = "https://github.com/music-assistant/frontend/releases/download/2.17.411/music_assistant_frontend-2.17.411-py3-none-any.whl" }
 wheels = [
-    { url = "https://github.com/music-assistant/frontend/releases/download/2.17.410/music_assistant_frontend-2.17.410-py3-none-any.whl", hash = "sha256:e18724ae9a7e274f72c710510012f6aa33dd8710c1b62b8a3bc29e12307e10dc" },
+    { url = "https://github.com/music-assistant/frontend/releases/download/2.17.411/music_assistant_frontend-2.17.411-py3-none-any.whl", hash = "sha256:e2c572b0689a5dd144c25ebb8700045647ca3b78e9ab5ff7b07ea35f33d23196" },
 ]
 
 [[package]]
@@ -1795,7 +1795,7 @@ dev = [
     { name = "aiosendspin", extras = ["server"], specifier = "==14.0.0" },
     { name = "av", specifier = "==19.0.2" },
     { name = "codespell", specifier = "==2.4.3" },
-    { name = "music-assistant", git = "https://github.com/music-assistant/server?rev=2.12.0.dev2026122203" },
+    { name = "music-assistant", git = "https://github.com/music-assistant/server?rev=2.12.0.dev2026122303" },
     { name = "mypy", specifier = "==2.3.0" },
     { name = "pre-commit", specifier = "==4.6.2" },
     { name = "pytest", specifier = "==9.1.1" },
