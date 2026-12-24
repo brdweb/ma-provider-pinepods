@@ -1460,7 +1460,7 @@ wheels = [
 [[package]]
 name = "music-assistant"
 version = "0.0.0"
-source = { git = "https://github.com/music-assistant/server?rev=2.12.0.dev2026122303#11b7889faa13e3c77cd19de72293be6da3a4460c" }
+source = { git = "https://github.com/music-assistant/server?rev=2.12.0.dev2026122403#b3779f33bd114daf239240cceb4f43859db07835" }
 dependencies = [
     { name = "aiodns" },
     { name = "aiofiles" },
@@ -1497,7 +1497,9 @@ dependencies = [
     { name = "propcache" },
     { name = "pyjwt", extra = ["crypto"] },
     { name = "python-slugify" },
+    { name = "scipy" },
     { name = "shortuuid" },
+    { name = "soundfile" },
     { name = "torch", version = "2.13.0", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "python_full_version < '3.15' and sys_platform == 'darwin'" },
     { name = "torch", version = "2.13.0+cpu", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "python_full_version >= '3.15' or sys_platform != 'darwin'" },
     { name = "torchaudio", version = "2.11.1", source = { registry = "https://download.pytorch.org/whl/cpu" }, marker = "sys_platform == 'darwin'" },
@@ -1509,24 +1511,24 @@ dependencies = [
 
 [[package]]
 name = "music-assistant-frontend"
-version = "2.17.411"
-source = { url = "https://github.com/music-assistant/frontend/releases/download/2.17.411/music_assistant_frontend-2.17.411-py3-none-any.whl" }
+version = "2.17.412"
+source = { url = "https://github.com/music-assistant/frontend/releases/download/2.17.412/music_assistant_frontend-2.17.412-py3-none-any.whl" }
 wheels = [
-    { url = "https://github.com/music-assistant/frontend/releases/download/2.17.411/music_assistant_frontend-2.17.411-py3-none-any.whl", hash = "sha256:e2c572b0689a5dd144c25ebb8700045647ca3b78e9ab5ff7b07ea35f33d23196" },
+    { url = "https://github.com/music-assistant/frontend/releases/download/2.17.412/music_assistant_frontend-2.17.412-py3-none-any.whl", hash = "sha256:1e58706f513e8f09e0fea67f0b83d200a3b5321406988ef3fc5a662b9f72b03d" },
 ]
 
 [[package]]
 name = "music-assistant-models"
-version = "1.1.271"
+version = "1.1.272"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "anyascii" },
     { name = "mashumaro" },
     { name = "orjson" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1d/d5/6ef96f88a59e87ee97406117049a40710c27369151658fc32e463102e895/music_assistant_models-1.1.271.tar.gz", hash = "sha256:d61a9cedce21aacabf5db1d8fb5107a5aa177867f034918aaf21d34d8867f1aa", size = 144704, upload-time = "2026-12-21T22:52:44.8Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/79/46/0d4d71c75e89db755d55aa8e40fe9e282d1826b8ad6058f2cd6e328a5189/music_assistant_models-1.1.272.tar.gz", hash = "sha256:6f60e43c33d86c5e04e2af4b419855a36b17531b20ab1628537dff35bb620302", size = 144700, upload-time = "2026-12-23T02:12:47.065Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/cb/b8/97932916fbabdaf7401479b905034b2c521530273884366e0b0beacbd6b8/music_assistant_models-1.1.271-py3-none-any.whl", hash = "sha256:7b8da395a791c0c5740050694ef981b79523c5154d78e37c4d069b1e3ea83b80", size = 103725, upload-time = "2026-12-21T22:52:43.516Z" },
+    { url = "https://files.pythonhosted.org/packages/3f/88/546759b3ac43fb054bdfae5e915a4b7f3e3891d65fcbc11cf4004920e9a9/music_assistant_models-1.1.272-py3-none-any.whl", hash = "sha256:dd1b00f254e2a4d8aef63ab232411ddebe28b8bbd454557c4d10e6443cfbe801", size = 103723, upload-time = "2026-12-23T02:12:45.934Z" },
 ]
 
 [[package]]
@@ -1795,7 +1797,7 @@ dev = [
     { name = "aiosendspin", extras = ["server"], specifier = "==14.0.0" },
     { name = "av", specifier = "==19.0.2" },
     { name = "codespell", specifier = "==2.4.3" },
-    { name = "music-assistant", git = "https://github.com/music-assistant/server?rev=2.12.0.dev2026122303" },
+    { name = "music-assistant", git = "https://github.com/music-assistant/server?rev=2.12.0.dev2026122403" },
     { name = "mypy", specifier = "==2.3.0" },
     { name = "pre-commit", specifier = "==4.6.2" },
     { name = "pytest", specifier = "==9.1.1" },
