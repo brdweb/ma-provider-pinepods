@@ -18,5 +18,18 @@
       "label": "PinePods API key",
       "description": "A personal API key for the PinePods library to sync."
     }
+  },
+  "media": {
+    "recommendations": {
+      "in_progress": {
+        "name": "In progress"
+      },
+      "recent_episodes": {
+        "name": "Recent episodes"
+      },
+      "queue": {
+        "name": "Queue"
+      }
+    }
   }
 }

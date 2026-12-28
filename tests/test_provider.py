@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -349,3 +350,195 @@ async def test_library_add(mass: MusicAssistant) -> None:
         )
         assert await provider.library_add(external_pod)
         assert added[-1] == {"user_id": 7, "feed_url": "https://example.org/external.xml"}
+
+
+async def test_episode_release_date(mass: MusicAssistant) -> None:
+    """Episode release_date parses naive and aware ISO dates as UTC."""
+    episodes = {
+        "1": {
+            "episodeid": 1,
+            "podcastid": 3,
+            "podcastname": "Example",
+            "episodetitle": "Naive",
+            "episodepubdate": "2026-12-27T10:15:00",
+        },
+        "2": {
+            "episodeid": 2,
+            "podcastid": 3,
+            "podcastname": "Example",
+            "episodetitle": "Aware",
+            "episodepubdate": "2026-12-27T05:15:00-05:00",
+        },
+        "3": {
+            "episodeid": 3,
+            "podcastid": 3,
+            "podcastname": "Example",
+            "episodetitle": "Invalid",
+            "episodepubdate": "not-a-date",
+        },
+    }
+
+    async def api(request: web.Request) -> web.Response:
+        route = request.match_info["route"]
+        if route == "get_user":
+            return web.json_response({"retrieved_id": 7})
+        if route == "get_episode_metadata":
+            ep_id = str((await request.json())["episode_id"])
+            return web.json_response({"episode": episodes[ep_id]})
+        raise web.HTTPNotFound
+
+    app = web.Application()
+    app.router.add_route("*", "/api/data/{route:.+}", api)
+    async with TestServer(app) as server:
+        step = await mass.config.setup_provider(DOMAIN)
+        step = await mass.config.submit_setup_flow(
+            step.flow_id, {"server_url": str(server.make_url("/")), "api_key": "test-personal-key"}
+        )
+        assert step.result, step.errors
+        provider = mass.get_provider(step.result["instance_id"])
+        assert isinstance(provider, MusicProvider)
+
+        expected = datetime(2026, 12, 27, 10, 15, tzinfo=UTC)
+        assert (await provider.get_podcast_episode("1")).metadata.release_date == expected
+        assert (await provider.get_podcast_episode("2")).metadata.release_date == expected
+        assert (await provider.get_podcast_episode("3")).metadata.release_date is None
+
+
+async def test_progress_sync_feeds_in_progress_row(mass: MusicAssistant) -> None:
+    """Podcast sync mirrors PinePods history into MA's playlog without echoing writes."""
+    if not await mass.webserver.auth.list_users():
+        await mass.webserver.auth.create_user("tester")
+    history: list[dict[str, Any]] = []
+    metadata_calls = 0
+    progress_posts = 0
+
+    async def api(request: web.Request) -> web.Response:
+        nonlocal metadata_calls, progress_posts
+        route = request.match_info["route"]
+        if route == "get_user":
+            return web.json_response({"retrieved_id": 7})
+        if route == "return_pods_extra/7":
+            return web.json_response(
+                {"pods": [{"podcastid": 3, "podcastname": "Example", "episodecount": 2}]}
+            )
+        if route == "podcast_episodes":
+            return web.json_response({"episodes": [], "total": 0})
+        if route == "user_history/7":
+            return web.json_response({"data": history, "total": len(history)})
+        if route == "get_episode_metadata":
+            metadata_calls += 1
+        if route == "progress":
+            progress_posts += 1
+        raise web.HTTPNotFound
+
+    app = web.Application()
+    app.router.add_route("*", "/api/data/{route:.+}", api)
+    async with TestServer(app) as server:
+        step = await mass.config.setup_provider(DOMAIN)
+        step = await mass.config.submit_setup_flow(
+            step.flow_id, {"server_url": str(server.make_url("/")), "api_key": "test-personal-key"}
+        )
+        assert step.result, step.errors
+        provider = mass.get_provider(step.result["instance_id"])
+        assert isinstance(provider, MusicProvider)
+
+        def _row(ep_id: int, duration: int, *, completed: bool, date: str) -> dict[str, Any]:
+            return {
+                "episodeid": ep_id,
+                "podcastname": "Example",
+                "episodetitle": f"Episode {ep_id}",
+                "episodeduration": 900,
+                "listenduration": duration,
+                "completed": completed,
+                "listendate": date,
+            }
+
+        history[:] = [_row(9, 240, completed=False, date="2026-12-27T10:00:00")]
+        await provider.sync_library(MediaType.PODCAST)
+        assert [item.item_id for item in await mass.music.in_progress_items()] == ["9"]
+
+        history[:] = [
+            _row(9, 900, completed=True, date="2026-12-27T11:00:00"),
+            _row(10, 120, completed=False, date="2026-12-27T12:00:00"),
+        ]
+        await provider.sync_library(MediaType.PODCAST)
+        assert [item.item_id for item in await mass.music.in_progress_items()] == ["10"]
+
+        history[:] = [_row(10, 0, completed=False, date="2026-12-27T13:00:00")]
+        await provider.sync_library(MediaType.PODCAST)
+        assert await mass.music.in_progress_items() == []
+        assert metadata_calls == 0
+        assert progress_posts == 0
+
+
+async def test_recommendations(mass: MusicAssistant) -> None:
+    """Home/Discover rows expose live in-progress, recent and optional queue episodes."""
+    requests: list[str] = []
+
+    def _ep(ep_id: int, *, completed: bool = False, youtube: bool = False) -> dict[str, Any]:
+        return {
+            "episodeid": ep_id,
+            "podcastid": 3,
+            "podcastname": "Example",
+            "episodetitle": f"Episode {ep_id}",
+            "episodeduration": 600,
+            "completed": completed,
+            "listenduration": 180 if not completed else 600,
+            "is_youtube": youtube,
+        }
+
+    payloads: dict[str, dict[str, Any]] = {
+        "user_history/7": {"data": [_ep(1), _ep(2, youtube=True)], "total": 2},
+        "return_episodes/7": {
+            "episodes": [_ep(3, completed=False), _ep(4, completed=True), _ep(5, youtube=True)],
+            "total": 3,
+        },
+        "get_queued_episodes": {"data": [_ep(6), _ep(7, youtube=True)]},
+    }
+
+    async def api(request: web.Request) -> web.Response:
+        route = request.match_info["route"]
+        requests.append(route)
+        if route == "get_user":
+            return web.json_response({"retrieved_id": 7})
+        if route in payloads:
+            return web.json_response(payloads[route])
+        raise web.HTTPNotFound
+
+    app = web.Application()
+    app.router.add_route("*", "/api/data/{route:.+}", api)
+    async with TestServer(app) as server:
+        step = await mass.config.setup_provider(DOMAIN)
+        step = await mass.config.submit_setup_flow(
+            step.flow_id, {"server_url": str(server.make_url("/")), "api_key": "test-personal-key"}
+        )
+        assert step.result, step.errors
+        instance_id = step.result["instance_id"]
+        provider = mass.get_provider(instance_id)
+        assert isinstance(provider, MusicProvider)
+
+        requests.clear()
+        rows = await provider.get_recommendations()
+        assert requests == []
+        assert [(r.item_id, r.enabled_by_default, r.supports_hide_played) for r in rows] == [
+            ("in_progress", True, False),
+            ("recent", True, True),
+            ("queue", False, False),
+        ]
+
+        recs = mass.music.recommendations
+        assert [
+            i.item_id for i in await recs.get_recommendation_items(instance_id, "in_progress")
+        ] == ["1"]
+        assert [i.item_id for i in await recs.get_recommendation_items(instance_id, "recent")] == [
+            "3",
+            "4",
+        ]
+        assert [
+            i.item_id
+            for i in await recs.get_recommendation_items(instance_id, "recent", hide_played=True)
+        ] == ["3"]
+        assert [i.item_id for i in await recs.get_recommendation_items(instance_id, "queue")] == [
+            "6"
+        ]
+        assert list(await recs.get_recommendation_items(instance_id, "unknown")) == []

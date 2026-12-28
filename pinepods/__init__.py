@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncGenerator, Sequence
+from contextlib import suppress
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, override
 
@@ -15,7 +16,7 @@ from music_assistant_models.enums import (
     ProviderFeature,
     StreamType,
 )
-from music_assistant_models.errors import MediaNotFoundError
+from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
 from music_assistant_models.media_items import (
     AudioFormat,
     BrowseFolder,
@@ -27,6 +28,7 @@ from music_assistant_models.media_items import (
     Podcast,
     PodcastEpisode,
     ProviderMapping,
+    RecommendationFolder,
     SearchResults,
     UniqueList,
 )
@@ -48,9 +50,12 @@ FEATURES = {
     ProviderFeature.LIBRARY_PODCASTS,
     ProviderFeature.LIBRARY_PODCASTS_EDIT,
     ProviderFeature.LIBRARY_PLAYLISTS,
+    ProviderFeature.RECOMMENDATIONS,
     ProviderFeature.SEARCH,
     ProviderFeature.BROWSE,
 }
+PROGRESS_SYNC_LIMIT = 50
+RECOMMENDATION_LIMIT = 20
 FOLDERS = {
     "podcasts": "Podcasts",
     "queue": "Queue",
@@ -60,6 +65,17 @@ FOLDERS = {
     "recent": "Recent",
     "playlists": "Playlists",
 }
+
+
+def _parse_utc(value: Any) -> datetime | None:
+    """Parse an ISO timestamp string as UTC, returning None when absent or invalid."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 async def setup(
@@ -87,6 +103,7 @@ class PinePodsProvider(MusicProvider):
         await self.client.login()
         self._reports: dict[str, tuple[float, int]] = {}
         self._report_lock = asyncio.Lock()
+        self._podcast_ids_by_name: dict[str, str | None] = {}
 
     def to_dict(self) -> dict[str, Any]:
         """Advertise an account match for the optional PinePods bridge."""
@@ -132,11 +149,10 @@ class PinePodsProvider(MusicProvider):
         item_id = str(row["episodeid"])
         duration = int(row.get("episodeduration") or 0)
         finished = bool(row.get("completed"))
-        date = str(row.get("episodepubdate") or "")
-        try:
-            position = int(datetime.fromisoformat(date).replace(tzinfo=UTC).timestamp())
-        except ValueError:
-            position = int(item_id)
+        published = _parse_utc(row.get("episodepubdate"))
+        position = int(published.timestamp()) if published else int(item_id)
+        metadata = self._metadata(row.get("episodedescription"), row.get("episodeartwork"))
+        metadata.release_date = published
         return PodcastEpisode(
             item_id=item_id,
             provider=self.instance_id,
@@ -152,14 +168,99 @@ class PinePodsProvider(MusicProvider):
             fully_played=finished,
             resume_position_ms=0 if finished else int(row.get("listenduration") or 0) * 1000,
             provider_mappings=self._mapping(item_id),
-            metadata=self._metadata(row.get("episodedescription"), row.get("episodeartwork")),
+            metadata=metadata,
         )
 
     async def get_library_podcasts(self) -> AsyncGenerator[Podcast]:
         """List subscribed podcasts."""
+        podcast_ids: dict[str, str | None] = {}
         async for row in self.client.rows(f"return_pods_extra/{self.client.user_id}", "pods"):
             if not row.get("is_youtube"):
+                name = str(row["podcastname"])
+                podcast_ids[name] = None if name in podcast_ids else str(row["podcastid"])
                 yield self._podcast(row)
+        self._podcast_ids_by_name = podcast_ids
+
+    @override
+    async def sync_library(self, media_type: MediaType) -> None:
+        """Sync the library and mirror PinePods listening progress into MA's playlog."""
+        await super().sync_library(media_type)
+        if media_type == MediaType.PODCAST:
+            await self._sync_progress()
+
+    async def _ensure_podcast_ids(self) -> None:
+        if not self._podcast_ids_by_name:
+            async for _ in self.get_library_podcasts():
+                pass
+
+    async def _episode_from_row(self, row: dict[str, Any]) -> PodcastEpisode:
+        if row.get("podcastid"):
+            return self._episode(row)
+        podcast_id = self._podcast_ids_by_name.get(str(row.get("podcastname") or ""))
+        if podcast_id:
+            return self._episode(row, podcast_id)
+        return await self.get_podcast_episode(str(row["episodeid"]))
+
+    async def _rows_to_episodes(self, rows: Sequence[dict[str, Any]]) -> list[PodcastEpisode]:
+        if any(not row.get("podcastid") for row in rows):
+            await self._ensure_podcast_ids()
+        episodes: list[PodcastEpisode] = []
+        for row in rows:
+            with suppress(MediaNotFoundError):
+                episodes.append(await self._episode_from_row(row))
+        return episodes
+
+    async def _history_page(self, filter_name: str, limit: int) -> list[dict[str, Any]]:
+        data = await self.client.request(
+            f"user_history/{self.client.user_id}",
+            {
+                "user_id": self.client.user_id,
+                "filter": filter_name,
+                "offset": 0,
+                "limit": limit,
+            },
+        )
+        return [{key.lower(): value for key, value in row.items()} for row in data["data"]]
+
+    async def _sync_progress(self) -> None:
+        try:
+            in_progress = await self._history_page("in_progress", PROGRESS_SYNC_LIMIT)
+            recent = await self._history_page("all", PROGRESS_SYNC_LIMIT)
+        except (MediaNotFoundError, ProviderUnavailableError) as err:
+            self.logger.debug("Skipping PinePods progress sync: %s", err)
+            return
+        seen: dict[str, dict[str, Any]] = {}
+        for row in (*in_progress, *recent):
+            if not row.get("is_youtube"):
+                seen.setdefault(str(row["episodeid"]), row)
+        rows = list(seen.values())
+        if any(not row.get("podcastid") for row in rows):
+            await self._ensure_podcast_ids()
+        for row in rows:
+            with suppress(MediaNotFoundError):
+                episode = await self._episode_from_row(row)
+                await self._apply_history_progress(episode, row)
+
+    async def _apply_history_progress(self, episode: PodcastEpisode, row: dict[str, Any]) -> None:
+        listened_at = _parse_utc(row.get("listendate"))
+        progress_timestamp = int(listened_at.timestamp()) if listened_at else None
+        completed = bool(row.get("completed"))
+        seconds = int(row.get("listenduration") or 0)
+        if not completed and seconds == 0:
+            await self.mass.music.mark_item_unplayed(
+                episode,
+                provider_instance_id=self.instance_id,
+                progress_timestamp=progress_timestamp,
+            )
+        else:
+            await self.mass.music.mark_item_played(
+                episode,
+                fully_played=completed,
+                seconds_played=int(episode.duration) if completed else seconds,
+                user_initiated=False,
+                provider_instance_id=self.instance_id,
+                progress_timestamp=progress_timestamp,
+            )
 
     async def get_podcast(self, prov_podcast_id: str) -> Podcast:
         """Load an individual podcast."""
@@ -229,14 +330,74 @@ class PinePodsProvider(MusicProvider):
     async def _episodes(
         self, route: str, field: str, params: dict[str, Any]
     ) -> list[PodcastEpisode]:
-        episodes = []
-        async for row in self.client.rows(route, field, params):
-            if not row.get("is_youtube"):
-                if not row.get("podcastid"):
-                    episodes.append(await self.get_podcast_episode(str(row["episodeid"])))
-                else:
-                    episodes.append(self._episode(row))
-        return episodes
+        rows = [
+            row async for row in self.client.rows(route, field, params) if not row.get("is_youtube")
+        ]
+        return await self._rows_to_episodes(rows)
+
+    @override
+    async def get_recommendations(self) -> list[RecommendationFolder]:
+        """Return Home/Discover rows backed by PinePods listening lists."""
+        return [
+            RecommendationFolder(
+                item_id="in_progress",
+                provider=self.instance_id,
+                name="In progress",
+                translation_key="in_progress",
+                icon="mdi-motion-play",
+                enabled_by_default=True,
+            ),
+            RecommendationFolder(
+                item_id="recent",
+                provider=self.instance_id,
+                name="Recent episodes",
+                translation_key="recent_episodes",
+                icon="mdi-podcast",
+                enabled_by_default=True,
+                supports_hide_played=True,
+            ),
+            RecommendationFolder(
+                item_id="queue",
+                provider=self.instance_id,
+                name="Queue",
+                translation_key="queue",
+                icon="mdi-playlist-play",
+                enabled_by_default=False,
+            ),
+        ]
+
+    @override
+    async def get_recommendation_items(
+        self, item_id: str
+    ) -> UniqueList[MediaItemType | ItemMapping | BrowseFolder]:
+        """Fetch live episodes for one PinePods Home/Discover row."""
+        uid = self.client.user_id
+        if item_id == "in_progress":
+            rows = [
+                row
+                for row in await self._history_page("in_progress", RECOMMENDATION_LIMIT)
+                if not row.get("is_youtube")
+            ]
+        elif item_id == "recent":
+            data = await self.client.request(
+                f"return_episodes/{uid}",
+                {"user_id": uid, "offset": 0, "limit": RECOMMENDATION_LIMIT},
+            )
+            rows = [
+                {key.lower(): value for key, value in row.items()}
+                for row in data["episodes"]
+                if not row.get("is_youtube")
+            ]
+        elif item_id == "queue":
+            data = await self.client.request("get_queued_episodes", {"user_id": uid})
+            rows = [
+                {key.lower(): value for key, value in row.items()}
+                for row in data["data"]
+                if not row.get("is_youtube")
+            ][:RECOMMENDATION_LIMIT]
+        else:
+            return UniqueList()
+        return UniqueList(await self._rows_to_episodes(rows))
 
     async def get_stream_details(self, item_id: str, media_type: MediaType) -> StreamDetails:
         """Resolve the signed stream only at playback time."""
