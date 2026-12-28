@@ -3,10 +3,16 @@
     "name": "PinePods",
     "description": "Browse your PinePods podcasts and sync listening progress."
   },
+  "setup_flow": {
+    "user": {
+      "title": "Connect to PinePods",
+      "description": "Enter the address of your PinePods server and a personal API key for the account to sync."
+    }
+  },
   "config_entries": {
     "server_url": {
       "label": "PinePods URL",
-      "description": "The address Music Assistant uses to reach PinePods."
+      "description": "The address Music Assistant uses to reach PinePods, for example `https://pinepods.example.com`."
     },
     "api_key": {
       "label": "PinePods API key",

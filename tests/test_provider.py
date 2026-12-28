@@ -9,6 +9,7 @@ from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 from music_assistant_models.enums import MediaType, ProviderTier
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
+from music_assistant_models.media_items import Podcast, ProviderMapping
 
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
@@ -257,3 +258,94 @@ async def test_burst_requests_use_concurrency_limit_and_respect_retry_after() ->
         with pytest.raises(ProviderUnavailableError, match="retry later"):
             await client.request("ping")
         assert hits == hits_after_429
+
+
+async def test_library_add(mass: MusicAssistant) -> None:
+    """Only HTTP(S) feeds are sent to PinePods when adding a podcast to the library."""
+    feeds = {
+        3: "single://episodes",
+        4: "local://show/ep.mp3",
+        5: "https://example.org/feed.xml",
+    }
+    added: list[dict[str, Any]] = []
+
+    async def api(request: web.Request) -> web.Response:
+        route = request.match_info["route"]
+        if route == "get_user":
+            return web.json_response({"retrieved_id": 7})
+        if route == "get_podcast_details":
+            podcast_id = int(request.query["podcast_id"])
+            return web.json_response({"details": {"feedurl": feeds[podcast_id]}})
+        if route == "add_custom_podcast":
+            added.append(await request.json())
+            return web.json_response({"ok": True})
+        raise web.HTTPNotFound
+
+    app = web.Application()
+    app.router.add_route("*", "/api/data/{route:.+}", api)
+    async with TestServer(app) as server:
+        step = await mass.config.setup_provider(DOMAIN)
+        step = await mass.config.submit_setup_flow(
+            step.flow_id, {"server_url": str(server.make_url("/")), "api_key": "test-personal-key"}
+        )
+        assert step.result, step.errors
+        instance_id = step.result["instance_id"]
+        provider = mass.get_provider(instance_id)
+        assert isinstance(provider, MusicProvider)
+
+        def _pod(provider_id: str, item_id: str, mappings: set[ProviderMapping]) -> Podcast:
+            return Podcast(
+                item_id=item_id,
+                provider=provider_id,
+                name="Example",
+                provider_mappings=mappings,
+            )
+
+        for podcast_id in (3, 4):
+            item_id = str(podcast_id)
+            own_pod = _pod(
+                instance_id,
+                item_id,
+                {
+                    ProviderMapping(
+                        item_id=item_id,
+                        provider_domain=DOMAIN,
+                        provider_instance=instance_id,
+                    )
+                },
+            )
+            assert not await provider.library_add(own_pod)
+        assert added == []
+
+        valid_pod = _pod(
+            instance_id,
+            "5",
+            {
+                ProviderMapping(
+                    item_id="5",
+                    provider_domain=DOMAIN,
+                    provider_instance=instance_id,
+                )
+            },
+        )
+        assert await provider.library_add(valid_pod)
+        assert added == [{"user_id": 7, "feed_url": "https://example.org/feed.xml"}]
+
+        external_pod = _pod(
+            "itunes_podcasts",
+            "ext-1",
+            {
+                ProviderMapping(
+                    item_id="single://episodes",
+                    provider_domain="podcastfeed",
+                    provider_instance="podcastfeed--1",
+                ),
+                ProviderMapping(
+                    item_id="https://example.org/external.xml",
+                    provider_domain="itunes_podcasts",
+                    provider_instance="itunes_podcasts",
+                ),
+            },
+        )
+        assert await provider.library_add(external_pod)
+        assert added[-1] == {"user_id": 7, "feed_url": "https://example.org/external.xml"}

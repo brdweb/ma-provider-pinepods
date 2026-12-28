@@ -161,22 +161,6 @@ class PinePodsProvider(MusicProvider):
             if not row.get("is_youtube"):
                 yield self._podcast(row)
 
-    @override
-    async def sync_library(self, media_type: MediaType) -> None:
-        """Keep episode counts current: the server stores one only for a podcast it has none for."""
-        await super().sync_library(media_type)
-        if media_type != MediaType.PODCAST:
-            return
-        podcasts = self.mass.music.podcasts
-        async for pod in self.get_library_podcasts():
-            item = await podcasts.get_library_item_by_prov_id(pod.item_id, self.instance_id)
-            if item and pod.total_episodes and item.total_episodes != pod.total_episodes:
-                await self.mass.music.database.update(
-                    podcasts.db_table,
-                    {"item_id": int(item.item_id)},
-                    {"total_episodes": pod.total_episodes},
-                )
-
     async def get_podcast(self, prov_podcast_id: str) -> Podcast:
         """Load an individual podcast."""
         data = await self.client.request(
@@ -394,7 +378,7 @@ class PinePodsProvider(MusicProvider):
                     {"user_id": self.client.user_id, "podcast_id": int(item.item_id)},
                 )
             )["details"]
-            feed = row["feedurl"]
+            feed = row.get("feedurl")
         else:
             feed = next(
                 (
@@ -405,7 +389,7 @@ class PinePodsProvider(MusicProvider):
                 ),
                 None,
             )
-        if not feed:
+        if not isinstance(feed, str) or not feed.startswith(("https://", "http://")):
             return False
         await self.client.request(
             "add_custom_podcast", body={"user_id": self.client.user_id, "feed_url": feed}
