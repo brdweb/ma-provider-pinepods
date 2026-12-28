@@ -50,6 +50,8 @@ class PinePodsClient:
         route: str,
         params: dict[str, Any] | None = None,
         body: dict[str, Any] | None = None,
+        *,
+        method: str | None = None,
     ) -> dict[str, Any]:
         """Request JSON without forwarding the key on redirects."""
         if time.monotonic() < self.retry_after:
@@ -59,7 +61,7 @@ class PinePodsClient:
                 raise ProviderUnavailableError("PinePods requested a retry later")
             try:
                 async with self.session.request(
-                    "GET" if body is None else "POST",
+                    method or ("GET" if body is None else "POST"),
                     self.origin.with_path(f"/api/data/{route}"),
                     headers={"Api-Key": self._key},
                     params=params,

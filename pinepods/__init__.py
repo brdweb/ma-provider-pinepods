@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, override
 from music_assistant_models.enums import (
     ContentType,
     ImageType,
+    LinkType,
     MediaType,
     ProviderFeature,
     StreamType,
@@ -22,6 +23,7 @@ from music_assistant_models.media_items import (
     BrowseFolder,
     ItemMapping,
     MediaItemImage,
+    MediaItemLink,
     MediaItemMetadata,
     MediaItemType,
     Playlist,
@@ -36,12 +38,22 @@ from music_assistant_models.streamdetails import StreamDetails
 from yarl import URL
 
 from music_assistant.constants import PlaylistPlayableItem
+from music_assistant.helpers.podcast_parsers import (
+    parse_chapters_from_json,
+    parse_podcast_persons,
+)
+from music_assistant.helpers.transcripts import (
+    cues_to_text,
+    document_to_text,
+    parse_transcript_cues,
+)
 from music_assistant.models.music_provider import MusicProvider
 
 from .client import PinePodsClient
 
 if TYPE_CHECKING:
     from music_assistant_models.config_entries import ProviderConfig
+    from music_assistant_models.media_items import MediaItemTranscriptCue
     from music_assistant_models.provider import ProviderManifest
 
     from music_assistant.mass import MusicAssistant
@@ -49,6 +61,7 @@ if TYPE_CHECKING:
 FEATURES = {
     ProviderFeature.LIBRARY_PODCASTS,
     ProviderFeature.LIBRARY_PODCASTS_EDIT,
+    ProviderFeature.FAVORITE_PODCASTS_EDIT,
     ProviderFeature.LIBRARY_PLAYLISTS,
     ProviderFeature.RECOMMENDATIONS,
     ProviderFeature.SEARCH,
@@ -56,6 +69,15 @@ FEATURES = {
 }
 PROGRESS_SYNC_LIMIT = 50
 RECOMMENDATION_LIMIT = 20
+TIMED_TRANSCRIPT_TYPES = (
+    "text/vtt",
+    "application/x-subrip",
+    "application/srt",
+    "text/srt",
+    "application/json",
+)
+TRANSCRIPT_CACHE_CATEGORY = 1
+TRANSCRIPT_CACHE_EXPIRATION = 86400
 FOLDERS = {
     "podcasts": "Podcasts",
     "queue": "Queue",
@@ -76,6 +98,41 @@ def _parse_utc(value: Any) -> datetime | None:
     except ValueError:
         return None
     return parsed.astimezone(UTC) if parsed.tzinfo else parsed.replace(tzinfo=UTC)
+
+
+def _parse_genres(raw: Any) -> set[str]:
+    """Extract stripped category names from PinePods' categories dict or list."""
+    if isinstance(raw, dict):
+        values = list(raw.values())
+    elif isinstance(raw, list):
+        values = raw
+    else:
+        return set()
+    return {name for item in values if isinstance(item, str) and (name := item.strip())}
+
+
+def _select_transcript_urls(transcripts: Any) -> list[str]:
+    """Return deduplicated transcript URLs ordered with timed formats first."""
+    if not isinstance(transcripts, list):
+        return []
+    candidates: list[tuple[int, str]] = []
+    for entry in transcripts:
+        if not isinstance(entry, dict):
+            continue
+        url = entry.get("url")
+        if not isinstance(url, str) or not (cleaned := url.strip()):
+            continue
+        # PinePods serializes "mime_type", while Podcasting 2.0 feeds use "type".
+        media_type = str(entry.get("type") or entry.get("mime_type") or "")
+        media_type = media_type.lower().split(";", 1)[0].strip()
+        rank = (
+            TIMED_TRANSCRIPT_TYPES.index(media_type)
+            if media_type in TIMED_TRANSCRIPT_TYPES
+            else len(TIMED_TRANSCRIPT_TYPES)
+        )
+        candidates.append((rank, cleaned))
+    candidates.sort(key=lambda item: item[0])
+    return list(dict.fromkeys(url for _, url in candidates))
 
 
 async def setup(
@@ -135,14 +192,26 @@ class PinePodsProvider(MusicProvider):
 
     def _podcast(self, row: dict[str, Any]) -> Podcast:
         item_id = str(row["podcastid"])
+        metadata = self._metadata(row.get("description"), row.get("artworkurl"))
+        if genres := _parse_genres(row.get("categories")):
+            metadata.genres = genres
+        if (explicit := row.get("explicit")) is not None:
+            metadata.explicit = bool(explicit)
+        if isinstance(website := row.get("websiteurl"), str) and (raw_url := website.strip()):
+            with suppress(ValueError):
+                link = URL(raw_url)
+                if link.scheme in {"http", "https"} and link.host and not link.user:
+                    metadata.links = {MediaItemLink(type=LinkType.WEBSITE, url=str(link))}
         return Podcast(
             item_id=item_id,
             provider=self.instance_id,
             name=row["podcastname"],
             publisher=row.get("author"),
             total_episodes=int(row.get("episodecount") or 0),
+            # Leave non-favorites as None; MA treats False as an explicit dislike.
+            favorite=True if row.get("isfavorite") else None,
             provider_mappings=self._mapping(item_id),
-            metadata=self._metadata(row.get("description"), row.get("artworkurl")),
+            metadata=metadata,
         )
 
     def _episode(self, row: dict[str, Any], podcast_id: str | None = None) -> PodcastEpisode:
@@ -280,9 +349,88 @@ class PinePodsProvider(MusicProvider):
             if not row.get("is_youtube"):
                 yield self._episode(row, prov_podcast_id)
 
+    async def _podcasting2_data(self, episode_id: str) -> dict[str, Any]:
+        try:
+            return await self.client.request(
+                "fetch_podcasting_2_data",
+                {"episode_id": int(episode_id), "user_id": self.client.user_id},
+            )
+        except MediaNotFoundError, ProviderUnavailableError:
+            return {}
+
+    async def _stored_transcript_url(self, episode_id: str) -> str | None:
+        try:
+            data = await self.client.request(
+                "episode_transcript",
+                {"episode_id": int(episode_id), "user_id": self.client.user_id},
+            )
+        except MediaNotFoundError, ProviderUnavailableError:
+            return None
+        if data.get("uploaded"):
+            return f"pinepods-internal://transcript/upload/{episode_id}"
+        if data.get("transcript"):
+            return f"pinepods-internal://transcript/{episode_id}"
+        return None
+
+    async def _fetch_transcript_text(self, url: str) -> str | None:
+        cached = await self.mass.cache.get(
+            key=url,
+            provider=self.instance_id,
+            category=TRANSCRIPT_CACHE_CATEGORY,
+            default=None,
+        )
+        if isinstance(cached, str):
+            return cached
+        try:
+            data = await self.client.request("fetch_transcript", body={"url": url})
+        except MediaNotFoundError, ProviderUnavailableError:
+            return None
+        content = data.get("content")
+        if not (data.get("success") and isinstance(content, str) and content.strip()):
+            return None
+        await self.mass.cache.set(
+            key=url,
+            provider=self.instance_id,
+            category=TRANSCRIPT_CACHE_CATEGORY,
+            data=content,
+            expiration=TRANSCRIPT_CACHE_EXPIRATION,
+        )
+        return content
+
     async def get_podcast_episode(self, prov_item_id: str) -> PodcastEpisode:
-        """Resolve a playable episode."""
-        return self._episode(await self.client.metadata(prov_item_id))
+        """Resolve a playable episode along with chapters, people and transcript availability."""
+        episode = self._episode(await self.client.metadata(prov_item_id))
+        p2 = await self._podcasting2_data(prov_item_id)
+        if chapters := parse_chapters_from_json(p2):
+            episode.metadata.chapters = chapters
+        if performers := parse_podcast_persons(p2.get("people")):
+            episode.metadata.performers = set(performers)
+        has_transcript = bool(_select_transcript_urls(p2.get("transcripts")))
+        if not has_transcript:
+            has_transcript = await self._stored_transcript_url(prov_item_id) is not None
+        episode.metadata.has_transcript = has_transcript
+        return episode
+
+    @override
+    async def get_podcast_episode_transcript(
+        self, prov_episode_id: str
+    ) -> tuple[str | None, list[MediaItemTranscriptCue] | None]:
+        """Fetch and parse a feed, AI-generated or uploaded episode transcript."""
+        p2 = await self._podcasting2_data(prov_episode_id)
+        feed_urls = _select_transcript_urls(p2.get("transcripts"))
+        raw: str | None = None
+        for url in feed_urls:
+            if (raw := await self._fetch_transcript_text(url)) is not None:
+                break
+        if raw is None:
+            stored_url = await self._stored_transcript_url(prov_episode_id)
+            if stored_url and stored_url not in feed_urls:
+                raw = await self._fetch_transcript_text(stored_url)
+        if raw is None:
+            return None, None
+        if cues := parse_transcript_cues(raw):
+            return cues_to_text(cues), cues
+        return document_to_text(raw) or None, None
 
     def _playlist(self, row: dict[str, Any]) -> Playlist:
         item_id = str(row["playlist_id"])
@@ -447,13 +595,24 @@ class PinePodsProvider(MusicProvider):
             return
         observed = time.time_ns() // 1_000_000
         async with self._report_lock:
+            if not is_playing and not fully_played and position == 0:
+                await self.client.request(
+                    "mark_episode_uncompleted",
+                    body={
+                        "episode_id": int(prov_item_id),
+                        "user_id": self.client.user_id,
+                        "is_youtube": False,
+                    },
+                )
+                self._reports.pop(prov_item_id, None)
+                return
             now = time.monotonic()
             last = self._reports.get(prov_item_id)
             if is_playing and last and now - last[0] < 5 and not fully_played:
                 return
             listened = 0 if not last else max(0, min(position - last[1], round(now - last[0]), 60))
-            duration = media_item.duration
-            finished = fully_played and bool(duration) and position >= duration * 0.9
+            duration = media_item.duration or 0
+            finished = fully_played and position >= duration * 0.9
             await self.client.request(
                 "progress",
                 body={
@@ -509,24 +668,48 @@ class PinePodsProvider(MusicProvider):
     async def search(
         self, search_query: str, media_types: list[MediaType], limit: int = 5
     ) -> SearchResults:
-        """Search the subscribed shows and their episodes."""
+        """Search subscribed shows, their episodes and smart playlists."""
         results = SearchResults()
-        if media_types and MediaType.PODCAST not in media_types:
-            return results
-        # MA returns podcasts in SearchResults. Include shows whose episodes
-        # match a query as well as subscriptions with matching names.
-        data = await self.client.request(
-            "search_data",
-            {"limit": limit},
-            {"user_id": self.client.user_id, "search_term": search_query},
-        )
-        matched = {str(row["podcastid"]) for row in data["data"] if not row.get("is_youtube")}
-        results.podcasts = [
-            pod
-            async for pod in self.get_library_podcasts()
-            if search_query.casefold() in pod.name.casefold() or pod.item_id in matched
-        ][:limit]
+        query = search_query.casefold()
+        if not media_types or MediaType.PODCAST in media_types:
+            # MA returns podcasts in SearchResults. Include shows whose episodes
+            # match a query as well as subscriptions with matching names.
+            data = await self.client.request(
+                "search_data",
+                {"limit": limit},
+                {"user_id": self.client.user_id, "search_term": search_query},
+            )
+            matched = {str(row["podcastid"]) for row in data["data"] if not row.get("is_youtube")}
+            results.podcasts = [
+                pod
+                async for pod in self.get_library_podcasts()
+                if query in pod.name.casefold() or pod.item_id in matched
+            ][:limit]
+        if not media_types or MediaType.PLAYLIST in media_types:
+            results.playlists = [
+                playlist
+                async for playlist in self.get_library_playlists()
+                if query in playlist.name.casefold()
+                or query in (playlist.metadata.description or "").casefold()
+            ][:limit]
         return results
+
+    @override
+    async def set_favorite(
+        self, prov_item_id: str, media_type: MediaType, favorite: bool | None
+    ) -> None:
+        """Mirror podcast favorite status changes back to PinePods."""
+        if media_type != MediaType.PODCAST:
+            return
+        await self.client.request(
+            "podcast/toggle_favorite",
+            body={
+                "user_id": self.client.user_id,
+                "podcast_id": int(prov_item_id),
+                "is_favorite": favorite is True,
+            },
+            method="PUT",
+        )
 
     async def library_add(self, item: MediaItemType) -> bool:
         """Subscribe to a podcast with a feed URL."""

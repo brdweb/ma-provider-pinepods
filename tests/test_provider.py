@@ -8,9 +8,14 @@ from typing import Any
 import pytest
 from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
-from music_assistant_models.enums import MediaType, ProviderTier
+from music_assistant_models.enums import LinkType, MediaType, ProviderTier
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
-from music_assistant_models.media_items import Podcast, ProviderMapping
+from music_assistant_models.media_items import (
+    ItemMapping,
+    Podcast,
+    PodcastEpisode,
+    ProviderMapping,
+)
 
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
@@ -542,3 +547,343 @@ async def test_recommendations(mass: MusicAssistant) -> None:
             "6"
         ]
         assert list(await recs.get_recommendation_items(instance_id, "unknown")) == []
+
+
+async def test_podcast_metadata_and_favorites(mass: MusicAssistant) -> None:
+    """Podcast metadata populates cleanly and favorites stay two-way without dislikes."""
+    if not await mass.webserver.auth.list_users():
+        await mass.webserver.auth.create_user("tester")
+    toggles: list[dict[str, Any]] = []
+    pods = [
+        {
+            "podcastid": 3,
+            "podcastname": "Fav Show",
+            "categories": {"102": "Technology", "103": " "},
+            "explicit": True,
+            "websiteurl": "https://example.org/show",
+            "isfavorite": True,
+        },
+        {
+            "podcastid": 4,
+            "podcastname": "Plain Show",
+            "categories": {},
+            "explicit": False,
+            "websiteurl": "https://user:pass@example.org/bad",
+            "isfavorite": False,
+        },
+    ]
+
+    async def api(request: web.Request) -> web.Response:
+        route = request.match_info["route"]
+        if route == "get_user":
+            return web.json_response({"retrieved_id": 7})
+        if route == "return_pods_extra/7":
+            return web.json_response({"pods": pods})
+        if route == "get_podcast_details":
+            return web.json_response({"details": {"podcastid": 5, "podcastname": "NoFav"}})
+        if route == "podcast_episodes":
+            return web.json_response({"episodes": [], "total": 0})
+        if route == "user_history/7":
+            return web.json_response({"data": [], "total": 0})
+        if route == "podcast/toggle_favorite":
+            assert request.method == "PUT"
+            toggles.append(await request.json())
+            return web.json_response({"detail": "ok"})
+        raise web.HTTPNotFound
+
+    app = web.Application()
+    app.router.add_route("*", "/api/data/{route:.+}", api)
+    async with TestServer(app) as server:
+        step = await mass.config.setup_provider(DOMAIN)
+        step = await mass.config.submit_setup_flow(
+            step.flow_id, {"server_url": str(server.make_url("/")), "api_key": "test-personal-key"}
+        )
+        assert step.result, step.errors
+        instance_id = step.result["instance_id"]
+        provider = mass.get_provider(instance_id)
+        assert isinstance(provider, MusicProvider)
+
+        listed = [pod async for pod in provider.get_library_podcasts()]
+        fav_pod, plain_pod = listed
+        assert fav_pod.metadata.genres == {"Technology"}
+        assert fav_pod.metadata.explicit is True
+        assert fav_pod.metadata.links is not None
+        assert [(link.type, link.url) for link in fav_pod.metadata.links] == [
+            (LinkType.WEBSITE, "https://example.org/show")
+        ]
+        assert fav_pod.favorite is True
+        assert plain_pod.metadata.explicit is False
+        assert not plain_pod.metadata.links
+        assert plain_pod.favorite is None
+        assert (await provider.get_podcast("5")).favorite is None
+
+        await provider.set_favorite("3", MediaType.PODCAST, favorite=True)
+        await provider.set_favorite("3", MediaType.PODCAST, favorite=False)
+        await provider.set_favorite("3", MediaType.PODCAST, favorite=None)
+        await provider.set_favorite("3", MediaType.PLAYLIST, favorite=True)
+        assert toggles == [
+            {"user_id": 7, "podcast_id": 3, "is_favorite": True},
+            {"user_id": 7, "podcast_id": 3, "is_favorite": False},
+            {"user_id": 7, "podcast_id": 3, "is_favorite": False},
+        ]
+
+        await provider.sync_library(MediaType.PODCAST)
+        stored = await mass.music.podcasts.get_library_item_by_prov_id("4", instance_id)
+        assert stored is not None
+        assert stored.uri is not None
+        await mass.music.set_item_favorite(stored.uri, favorite=True)
+        assert toggles[-1] == {"user_id": 7, "podcast_id": 4, "is_favorite": True}
+
+
+async def test_episode_chapters_people_and_feed_transcript(mass: MusicAssistant) -> None:
+    """Episode details attach chapters, people and cached Podcasting 2.0 transcripts."""
+    fetched_urls: list[str] = []
+    p2_data = {
+        "chapters": [
+            {"startTime": 0, "title": "Intro"},
+            {"startTime": 30, "title": "Hidden", "toc": False},
+            {"startTime": 60, "title": "Main", "endTime": 120},
+        ],
+        "people": [{"name": "Alice"}, {"name": "alice"}, {"name": "Bob"}],
+        "transcripts": [
+            {"url": "https://example.org/t.txt", "mime_type": "text/plain"},
+            {"url": "https://example.org/t.vtt", "mime_type": "text/vtt; charset=utf-8"},
+        ],
+    }
+    responses: dict[str, dict[str, Any]] = {
+        "get_user": {"retrieved_id": 7},
+        "get_episode_metadata": {
+            "episode": {"episodeid": 9, "podcastid": 3, "podcastname": "Ex", "episodetitle": "Feed"}
+        },
+        "fetch_podcasting_2_data": p2_data,
+    }
+
+    async def api(request: web.Request) -> web.Response:
+        route = request.match_info["route"]
+        if route == "fetch_transcript":
+            fetched_urls.append(str((await request.json())["url"]))
+            return web.json_response(
+                {
+                    "success": True,
+                    "content": "WEBVTT\n\n00:00:00.000 --> 00:00:02.000\nHello world\n",
+                }
+            )
+        if route in responses:
+            return web.json_response(responses[route])
+        raise web.HTTPNotFound
+
+    app = web.Application()
+    app.router.add_route("*", "/api/data/{route:.+}", api)
+    async with TestServer(app) as server:
+        step = await mass.config.setup_provider(DOMAIN)
+        step = await mass.config.submit_setup_flow(
+            step.flow_id, {"server_url": str(server.make_url("/")), "api_key": "test-personal-key"}
+        )
+        assert step.result, step.errors
+        provider = mass.get_provider(step.result["instance_id"])
+        assert isinstance(provider, MusicProvider)
+
+        ep = await provider.get_podcast_episode("9")
+        assert ep.metadata.chapters is not None
+        assert [(c.position, c.name, c.start, c.end) for c in ep.metadata.chapters] == [
+            (1, "Intro", 0.0, None),
+            (2, "Main", 60.0, 120.0),
+        ]
+        assert ep.metadata.performers == {"Alice", "Bob"}
+        assert ep.metadata.has_transcript is True
+
+        text, cues = await provider.get_podcast_episode_transcript("9")
+        assert text == "Hello world"
+        assert cues is not None
+        assert len(cues) == 1
+        assert fetched_urls == ["https://example.org/t.vtt"]
+        # Second fetch serves from cache without calling fetch_transcript again.
+        assert await provider.get_podcast_episode_transcript("9") == (text, cues)
+        assert fetched_urls == ["https://example.org/t.vtt"]
+
+
+async def test_episode_stored_and_missing_transcripts(mass: MusicAssistant) -> None:
+    """AI-generated and uploaded transcripts resolve via internal URLs; errors yield None."""
+    fetched_urls: list[str] = []
+    stored_map = {
+        "10": {"transcript": "AI body", "uploaded": None},
+        "11": {"transcript": None, "uploaded": {"filename": "notes.txt"}},
+    }
+    bodies = {
+        "pinepods-internal://transcript/10": ("1\n00:00:00,000 --> 00:00:02,000\nGenerated line\n"),
+        "pinepods-internal://transcript/upload/11": "Plain uploaded transcript",
+    }
+
+    async def api(request: web.Request) -> web.Response:
+        route = request.match_info["route"]
+        if route == "get_user":
+            return web.json_response({"retrieved_id": 7})
+        if route == "get_episode_metadata":
+            ep_id = str((await request.json())["episode_id"])
+            return web.json_response(
+                {
+                    "episode": {
+                        "episodeid": int(ep_id),
+                        "podcastid": 3,
+                        "podcastname": "Ex",
+                        "episodetitle": ep_id,
+                    }
+                }
+            )
+        if route == "fetch_podcasting_2_data":
+            return (
+                web.Response(status=500)
+                if request.query["episode_id"] == "12"
+                else web.json_response({"chapters": [], "people": [], "transcripts": []})
+            )
+        if route == "episode_transcript":
+            ep_id = request.query["episode_id"]
+            return (
+                web.Response(status=404) if ep_id == "12" else web.json_response(stored_map[ep_id])
+            )
+        if route == "fetch_transcript":
+            url = str((await request.json())["url"])
+            fetched_urls.append(url)
+            return web.json_response({"success": True, "content": bodies[url]})
+        raise web.HTTPNotFound
+
+    app = web.Application()
+    app.router.add_route("*", "/api/data/{route:.+}", api)
+    async with TestServer(app) as server:
+        step = await mass.config.setup_provider(DOMAIN)
+        step = await mass.config.submit_setup_flow(
+            step.flow_id, {"server_url": str(server.make_url("/")), "api_key": "test-personal-key"}
+        )
+        assert step.result, step.errors
+        provider = mass.get_provider(step.result["instance_id"])
+        assert isinstance(provider, MusicProvider)
+
+        assert (await provider.get_podcast_episode("10")).metadata.has_transcript is True
+        ai_text, ai_cues = await provider.get_podcast_episode_transcript("10")
+        assert ai_text == "Generated line"
+        assert ai_cues is not None
+        assert fetched_urls[-1] == "pinepods-internal://transcript/10"
+
+        assert (await provider.get_podcast_episode("11")).metadata.has_transcript is True
+        assert await provider.get_podcast_episode_transcript("11") == (
+            "Plain uploaded transcript",
+            None,
+        )
+        assert fetched_urls[-1] == "pinepods-internal://transcript/upload/11"
+
+        assert (await provider.get_podcast_episode("12")).metadata.has_transcript is False
+        assert await provider.get_podcast_episode_transcript("12") == (None, None)
+
+
+async def test_unplay_and_zero_duration_completion(mass: MusicAssistant) -> None:
+    """Zero-position stops clear completion and zero-duration completions mark finished."""
+    unplayed: list[dict[str, Any]] = []
+    progress: list[dict[str, Any]] = []
+
+    async def api(request: web.Request) -> web.Response:
+        route = request.match_info["route"]
+        if route == "get_user":
+            return web.json_response({"retrieved_id": 7})
+        if route == "mark_episode_uncompleted":
+            unplayed.append(await request.json())
+            return web.json_response({"ok": True})
+        if route == "progress":
+            progress.append(await request.json())
+            return web.json_response({"results": []})
+        raise web.HTTPNotFound
+
+    app = web.Application()
+    app.router.add_route("*", "/api/data/{route:.+}", api)
+    async with TestServer(app) as server:
+        step = await mass.config.setup_provider(DOMAIN)
+        step = await mass.config.submit_setup_flow(
+            step.flow_id, {"server_url": str(server.make_url("/")), "api_key": "test-personal-key"}
+        )
+        assert step.result, step.errors
+        instance_id = step.result["instance_id"]
+        provider = mass.get_provider(instance_id)
+        assert isinstance(provider, MusicProvider)
+
+        episode = PodcastEpisode(
+            item_id="9",
+            provider=instance_id,
+            name="Zero",
+            position=1,
+            duration=0,
+            podcast=ItemMapping(
+                media_type=MediaType.PODCAST,
+                item_id="3",
+                provider=instance_id,
+                name="Ex",
+            ),
+            provider_mappings={
+                ProviderMapping(item_id="9", provider_domain=DOMAIN, provider_instance=instance_id)
+            },
+        )
+        kind = MediaType.PODCAST_EPISODE
+        await provider.on_played(
+            kind, "9", fully_played=False, position=0, media_item=episode, is_playing=False
+        )
+        assert unplayed == [{"episode_id": 9, "user_id": 7, "is_youtube": False}]
+        assert progress == []
+
+        await provider.on_played(
+            kind, "9", fully_played=True, position=0, media_item=episode, is_playing=False
+        )
+        assert len(progress) == 1
+        assert progress[0]["updates"][0]["finished"] is True
+
+
+async def test_search_podcasts_and_playlists(mass: MusicAssistant) -> None:
+    """Playlist search matches name and description without querying episode search."""
+    search_hits = 0
+
+    async def api(request: web.Request) -> web.Response:
+        nonlocal search_hits
+        route = request.match_info["route"]
+        if route == "get_user":
+            return web.json_response({"retrieved_id": 7})
+        if route == "search_data":
+            search_hits += 1
+            return web.json_response({"data": [{"podcastid": 3, "is_youtube": False}]})
+        if route == "return_pods_extra/7":
+            return web.json_response(
+                {
+                    "pods": [
+                        {"podcastid": 3, "podcastname": "Example Show"},
+                        {"podcastid": 4, "podcastname": "Other"},
+                    ]
+                }
+            )
+        if route == "get_playlists":
+            return web.json_response(
+                {
+                    "playlists": [
+                        {"playlist_id": 1, "name": "Example Mix", "description": "Daily picks"},
+                        {"playlist_id": 2, "name": "Commute", "description": "Short episodes"},
+                        {"playlist_id": 3, "name": "Short Walks", "description": "Morning"},
+                    ]
+                }
+            )
+        raise web.HTTPNotFound
+
+    app = web.Application()
+    app.router.add_route("*", "/api/data/{route:.+}", api)
+    async with TestServer(app) as server:
+        step = await mass.config.setup_provider(DOMAIN)
+        step = await mass.config.submit_setup_flow(
+            step.flow_id, {"server_url": str(server.make_url("/")), "api_key": "test-personal-key"}
+        )
+        assert step.result, step.errors
+        provider = mass.get_provider(step.result["instance_id"])
+        assert isinstance(provider, MusicProvider)
+
+        playlist_only = await provider.search("short", [MediaType.PLAYLIST], limit=1)
+        assert search_hits == 0
+        assert playlist_only.podcasts == []
+        assert [p.item_id for p in playlist_only.playlists] == ["2"]
+
+        both = await provider.search("example", [MediaType.PODCAST, MediaType.PLAYLIST], limit=5)
+        assert search_hits == 1
+        assert [p.item_id for p in both.podcasts] == ["3"]
+        assert [p.item_id for p in both.playlists] == ["1"]
