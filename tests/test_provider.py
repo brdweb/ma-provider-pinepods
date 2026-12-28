@@ -2,6 +2,7 @@
 
 import asyncio
 import time
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
@@ -9,7 +10,12 @@ from aiohttp import ClientSession, web
 from aiohttp.test_utils import TestServer
 from music_assistant_models.enums import MediaType, ProviderTier
 from music_assistant_models.errors import MediaNotFoundError, ProviderUnavailableError
-from music_assistant_models.media_items import Podcast, ProviderMapping
+from music_assistant_models.media_items import (
+    ItemMapping,
+    MediaItemType,
+    Podcast,
+    ProviderMapping,
+)
 
 from music_assistant.mass import MusicAssistant
 from music_assistant.models.music_provider import MusicProvider
@@ -349,3 +355,159 @@ async def test_library_add(mass: MusicAssistant) -> None:
         )
         assert await provider.library_add(external_pod)
         assert added[-1] == {"user_id": 7, "feed_url": "https://example.org/external.xml"}
+
+
+async def test_batch_mark_older_episodes_played_and_unplayed(mass: MusicAssistant) -> None:
+    """Batch marks chunk progress writes, clear completion in bulk, and fall back on 404."""
+    base_date = datetime(2025, 1, 1, tzinfo=UTC)
+    episodes = [
+        {
+            "episodeid": idx,
+            "podcastid": 3,
+            "podcastname": "Example",
+            "episodetitle": f"Episode {idx}",
+            "episodeurl": f"https://example.org/ep{idx}.mp3",
+            "episodeduration": 0 if idx == 1 else 900,
+            "episodepubdate": (base_date + timedelta(days=idx)).isoformat(),
+            "completed": False,
+            "listenduration": 0,
+        }
+        for idx in range(1, 506)
+    ]
+    progress_calls: list[dict[str, Any]] = []
+    bulk_uncomplete_calls: list[dict[str, Any]] = []
+    single_uncomplete_calls: list[dict[str, Any]] = []
+    bulk_supported = True
+    reported = asyncio.Event()
+
+    async def api(request: web.Request) -> web.Response:
+        route = request.match_info["route"]
+        if route == "get_user":
+            return web.json_response({"retrieved_id": 7})
+        if route == "podcast_episodes":
+            offset, limit = int(request.query["offset"]), int(request.query["limit"])
+            return web.json_response(
+                {"episodes": episodes[offset : offset + limit], "total": len(episodes)}
+            )
+        if route == "progress":
+            progress_calls.append(await request.json())
+            if sum(len(call["updates"]) for call in progress_calls) >= 504:
+                reported.set()
+            return web.json_response({"results": []})
+        if route == "bulk_mark_episodes_uncompleted" and bulk_supported:
+            bulk_uncomplete_calls.append(await request.json())
+            return web.json_response({"message": "ok", "processed_count": 3})
+        if route == "mark_episode_uncompleted":
+            single_uncomplete_calls.append(await request.json())
+            return web.json_response({"detail": "Episode marked as uncompleted."})
+        raise web.HTTPNotFound
+
+    app = web.Application()
+    app.router.add_route("*", "/api/data/{route:.+}", api)
+    async with TestServer(app) as server:
+        step = await mass.config.setup_provider(DOMAIN)
+        step = await mass.config.submit_setup_flow(
+            step.flow_id, {"server_url": str(server.make_url("/")), "api_key": "test-personal-key"}
+        )
+        assert step.result, step.errors
+        instance_id = step.result["instance_id"]
+        provider = mass.get_provider(instance_id)
+        assert isinstance(provider, MusicProvider)
+
+        assert await mass.music.podcasts.mark_older_episodes_played("3", instance_id, "505") == 504
+        async with asyncio.timeout(5):
+            await reported.wait()
+
+        assert [len(call["updates"]) for call in progress_calls] == [500, 4]
+        all_updates = [u for call in progress_calls for u in call["updates"]]
+        assert all(u["listened"] == 0 and u["finished"] is True for u in all_updates)
+        assert any(u["episode_id"] == 1 and u["duration"] == 0 for u in all_updates)
+
+        by_id = {ep.item_id: ep async for ep in provider.get_podcast_episodes("3")}
+        batch: list[MediaItemType | ItemMapping] = [by_id["1"], by_id["2"], by_id["3"]]
+
+        await mass.music.mark_items_unplayed(batch)
+        assert bulk_uncomplete_calls == [
+            {"episode_ids": [1, 2, 3], "user_id": 7, "is_youtube": False}
+        ]
+        assert single_uncomplete_calls == []
+
+        bulk_supported = False
+        await mass.music.mark_items_unplayed(batch)
+        assert [call["episode_id"] for call in single_uncomplete_calls] == [1, 2, 3]
+        assert all(
+            call["user_id"] == 7 and call["is_youtube"] is False for call in single_uncomplete_calls
+        )
+
+
+async def test_on_played_uncomplete_and_zero_duration(mass: MusicAssistant) -> None:
+    """Single unplay calls mark_episode_uncompleted and zero-duration marks finish."""
+    episodes = {
+        "1": {
+            "episodeid": 1,
+            "podcastid": 3,
+            "podcastname": "Example",
+            "episodetitle": "Zero length",
+            "episodeurl": "https://example.org/ep1.mp3",
+            "episodeduration": 0,
+        },
+        "2": {
+            "episodeid": 2,
+            "podcastid": 3,
+            "podcastname": "Example",
+            "episodetitle": "Normal",
+            "episodeurl": "https://example.org/ep2.mp3",
+            "episodeduration": 900,
+        },
+    }
+    progress_calls: list[dict[str, Any]] = []
+    uncomplete_calls: list[dict[str, Any]] = []
+
+    async def api(request: web.Request) -> web.Response:
+        route = request.match_info["route"]
+        if route == "get_user":
+            return web.json_response({"retrieved_id": 7})
+        if route == "get_episode_metadata":
+            ep_id = str((await request.json())["episode_id"])
+            return web.json_response({"episode": episodes[ep_id]})
+        if route == "progress":
+            progress_calls.append(await request.json())
+            return web.json_response({"results": []})
+        if route == "mark_episode_uncompleted":
+            uncomplete_calls.append(await request.json())
+            return web.json_response({"detail": "Episode marked as uncompleted."})
+        raise web.HTTPNotFound
+
+    app = web.Application()
+    app.router.add_route("*", "/api/data/{route:.+}", api)
+    async with TestServer(app) as server:
+        step = await mass.config.setup_provider(DOMAIN)
+        step = await mass.config.submit_setup_flow(
+            step.flow_id, {"server_url": str(server.make_url("/")), "api_key": "test-personal-key"}
+        )
+        assert step.result, step.errors
+        provider = mass.get_provider(step.result["instance_id"])
+        assert isinstance(provider, MusicProvider)
+
+        ep_one = await provider.get_podcast_episode("1")
+        ep_two = await provider.get_podcast_episode("2")
+        kind = MediaType.PODCAST_EPISODE
+
+        await provider.on_played(
+            kind, "2", fully_played=False, position=0, media_item=ep_two, is_playing=False
+        )
+        assert uncomplete_calls == [{"episode_id": 2, "user_id": 7, "is_youtube": False}]
+        assert progress_calls == []
+
+        uncomplete_calls.clear()
+        await provider.on_played(
+            kind, "2", fully_played=False, position=0, media_item=ep_two, is_playing=True
+        )
+        assert uncomplete_calls == []
+        assert len(progress_calls) == 1
+
+        progress_calls.clear()
+        await provider.on_played(
+            kind, "1", fully_played=True, position=0, media_item=ep_one, is_playing=False
+        )
+        assert progress_calls[0]["updates"][0]["finished"] is True

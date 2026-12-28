@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import time
 from collections.abc import AsyncGenerator, Sequence
+from contextlib import suppress
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, override
 
@@ -43,6 +44,9 @@ if TYPE_CHECKING:
     from music_assistant_models.provider import ProviderManifest
 
     from music_assistant.mass import MusicAssistant
+    from music_assistant.models.music_provider import PlayReport
+
+MAX_PROGRESS_UPDATES = 500
 
 FEATURES = {
     ProviderFeature.LIBRARY_PODCASTS,
@@ -71,6 +75,8 @@ async def setup(
 
 class PinePodsProvider(MusicProvider):
     """Expose subscriptions as native podcasts and report progress back to their owner."""
+
+    play_report_limit: int | None = None
 
     @property
     def is_streaming_provider(self) -> bool:
@@ -286,13 +292,24 @@ class PinePodsProvider(MusicProvider):
             return
         observed = time.time_ns() // 1_000_000
         async with self._report_lock:
+            if not is_playing and not fully_played and position == 0:
+                await self.client.request(
+                    "mark_episode_uncompleted",
+                    body={
+                        "episode_id": int(prov_item_id),
+                        "user_id": self.client.user_id,
+                        "is_youtube": False,
+                    },
+                )
+                self._reports.pop(prov_item_id, None)
+                return
             now = time.monotonic()
             last = self._reports.get(prov_item_id)
             if is_playing and last and now - last[0] < 5 and not fully_played:
                 return
             listened = 0 if not last else max(0, min(position - last[1], round(now - last[0]), 60))
-            duration = media_item.duration
-            finished = fully_played and bool(duration) and position >= duration * 0.9
+            duration = media_item.duration or 0
+            finished = fully_played and position >= duration * 0.9
             await self.client.request(
                 "progress",
                 body={
@@ -314,6 +331,77 @@ class PinePodsProvider(MusicProvider):
                 self._reports[prov_item_id] = (now, position)
             else:
                 self._reports.pop(prov_item_id, None)
+
+    @override
+    async def on_played_batch(self, reports: list[PlayReport]) -> None:
+        """Send batch played and unplayed marks in chunked PinePods API calls."""
+        episode_reports: list[tuple[PlayReport, PodcastEpisode]] = [
+            (report, report.media_item)
+            for report in reports
+            if isinstance(report.media_item, PodcastEpisode)
+        ]
+        if not episode_reports:
+            return
+        observed = time.time_ns() // 1_000_000
+        async with self._report_lock:
+            progress_updates: list[dict[str, Any]] = []
+            unplayed_ids: list[int] = []
+            for report, episode in episode_reports:
+                self._reports.pop(report.prov_item_id, None)
+                if not report.fully_played and report.position == 0:
+                    unplayed_ids.append(int(report.prov_item_id))
+                    continue
+                duration = episode.duration or 0
+                progress_updates.append(
+                    {
+                        "episode_id": int(report.prov_item_id),
+                        "at": observed,
+                        "position": report.position,
+                        "duration": duration,
+                        "listened": 0,
+                        "finished": report.fully_played and report.position >= duration * 0.9,
+                    }
+                )
+            for start in range(0, len(progress_updates), MAX_PROGRESS_UPDATES):
+                await self.client.request(
+                    "progress",
+                    body={
+                        "client": "music_assistant",
+                        "sent_at": time.time_ns() // 1_000_000,
+                        "updates": progress_updates[start : start + MAX_PROGRESS_UPDATES],
+                    },
+                )
+            for start in range(0, len(unplayed_ids), MAX_PROGRESS_UPDATES):
+                await self._mark_uncompleted_batch(
+                    unplayed_ids[start : start + MAX_PROGRESS_UPDATES]
+                )
+
+    async def _mark_uncompleted_batch(self, episode_ids: list[int]) -> None:
+        """Clear completion in bulk, falling back per episode on older PinePods servers."""
+        if len(episode_ids) > 1:
+            try:
+                await self.client.request(
+                    "bulk_mark_episodes_uncompleted",
+                    body={
+                        "episode_ids": episode_ids,
+                        "user_id": self.client.user_id,
+                        "is_youtube": False,
+                    },
+                )
+            except MediaNotFoundError:
+                pass
+            else:
+                return
+        for episode_id in episode_ids:
+            with suppress(MediaNotFoundError):
+                await self.client.request(
+                    "mark_episode_uncompleted",
+                    body={
+                        "episode_id": episode_id,
+                        "user_id": self.client.user_id,
+                        "is_youtube": False,
+                    },
+                )
 
     def _folder(self, key: str, name: str) -> BrowseFolder:
         return BrowseFolder(
